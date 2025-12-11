@@ -1602,7 +1602,7 @@ function pis_render_add_product_section() {
                 <label>قیمت:</label>
                 <input type="number" step="any" name="product_price" required>
             </div>
-            <div class="pis-form-group">
+             <div class="pis-form-group">
                 <label><input type="checkbox" name="is_dollar" value="1"> قیمت به دلار می‌باشد</label>
             </div>
             <div class="pis-form-group">
