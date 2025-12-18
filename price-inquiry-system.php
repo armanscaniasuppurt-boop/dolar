@@ -8,10 +8,19 @@
 
 if (!defined('ABSPATH')) exit;
 
+define('PIS_PLUGIN_VERSION', '5.0');
+define('PIS_DB_VERSION', '2.0');
+
 // ===================================================================================
 // SECTION 1: DATABASE SETUP & HELPERS
 // ===================================================================================
-register_activation_hook(__FILE__, 'pis_create_database_tables');
+register_activation_hook(__FILE__, 'pis_activate_plugin');
+function pis_activate_plugin() {
+    pis_create_database_tables();
+    // Store the initial DB version
+    add_option('pis_db_version', PIS_DB_VERSION);
+}
+
 function pis_create_database_tables() { 
     global $wpdb; 
     $charset_collate = $wpdb->get_charset_collate(); 
@@ -88,28 +97,16 @@ function pis_create_database_tables() {
     dbDelta($sql_tickets); 
 }
 
-// تابع برای بررسی و ایجاد جداول در صورت عدم وجود
-function pis_check_database_tables() {
-    global $wpdb;
-    
-    $tables = [
-        $wpdb->prefix . 'pis_employees',
-        $wpdb->prefix . 'pis_employee_logs', 
-        $wpdb->prefix . 'pis_inquiry_categories',
-        $wpdb->prefix . 'pis_inquiry_products',
-        $wpdb->prefix . 'pis_tickets'
-    ];
-    
-    foreach ($tables as $table) {
-        if ($wpdb->get_var("SHOW TABLES LIKE '$table'") != $table) {
-            pis_create_database_tables();
-            break;
-        }
+// بررسی جداول هنگام لود پلاگین
+add_action('plugins_loaded', 'pis_update_db_check');
+
+function pis_update_db_check() {
+    $current_db_version = get_option('pis_db_version');
+    if ($current_db_version !== PIS_DB_VERSION) {
+        pis_create_database_tables(); // This function contains all table definitions
+        update_option('pis_db_version', PIS_DB_VERSION);
     }
 }
-
-// بررسی جداول هنگام لود پلاگین
-add_action('plugins_loaded', 'pis_check_database_tables');
 
 function pis_format_date_to_jalali($gregorian_date_string, $format = 'Y/m/d H:i') { 
     if (function_exists('parsidate')) { 
