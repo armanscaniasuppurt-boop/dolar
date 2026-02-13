@@ -8,10 +8,19 @@
 
 if (!defined('ABSPATH')) exit;
 
+define('PIS_PLUGIN_VERSION', '5.0');
+define('PIS_DB_VERSION', '2.0');
+
 // ===================================================================================
 // SECTION 1: DATABASE SETUP & HELPERS
 // ===================================================================================
-register_activation_hook(__FILE__, 'pis_create_database_tables');
+register_activation_hook(__FILE__, 'pis_activate_plugin');
+function pis_activate_plugin() {
+    pis_create_database_tables();
+    // Store the initial DB version
+    add_option('pis_db_version', PIS_DB_VERSION);
+}
+
 function pis_create_database_tables() { 
     global $wpdb; 
     $charset_collate = $wpdb->get_charset_collate(); 
@@ -59,6 +68,7 @@ function pis_create_database_tables() {
         brand varchar(100) DEFAULT '' NOT NULL, 
         car_models text NOT NULL, 
         price decimal(15, 2) NOT NULL, 
+        is_dollar tinyint(1) NOT NULL DEFAULT 0,
         description text NOT NULL, 
         inquiry_interval_days int(11) NOT NULL DEFAULT 7, 
         last_inquiry_date date NOT NULL, 
@@ -87,28 +97,16 @@ function pis_create_database_tables() {
     dbDelta($sql_tickets); 
 }
 
-// تابع برای بررسی و ایجاد جداول در صورت عدم وجود
-function pis_check_database_tables() {
-    global $wpdb;
-    
-    $tables = [
-        $wpdb->prefix . 'pis_employees',
-        $wpdb->prefix . 'pis_employee_logs', 
-        $wpdb->prefix . 'pis_inquiry_categories',
-        $wpdb->prefix . 'pis_inquiry_products',
-        $wpdb->prefix . 'pis_tickets'
-    ];
-    
-    foreach ($tables as $table) {
-        if ($wpdb->get_var("SHOW TABLES LIKE '$table'") != $table) {
-            pis_create_database_tables();
-            break;
-        }
+// بررسی جداول هنگام لود پلاگین
+add_action('plugins_loaded', 'pis_update_db_check');
+
+function pis_update_db_check() {
+    $current_db_version = get_option('pis_db_version');
+    if ($current_db_version !== PIS_DB_VERSION) {
+        pis_create_database_tables(); // This function contains all table definitions
+        update_option('pis_db_version', PIS_DB_VERSION);
     }
 }
-
-// بررسی جداول هنگام لود پلاگین
-add_action('plugins_loaded', 'pis_check_database_tables');
 
 function pis_format_date_to_jalali($gregorian_date_string, $format = 'Y/m/d H:i') { 
     if (function_exists('parsidate')) { 
@@ -134,6 +132,53 @@ function pis_format_date_to_jalali($gregorian_date_string, $format = 'Y/m/d H:i'
         } 
     } 
 }
+
+// ===================================================================================
+// SECTION 1.5: CURRENCY CONVERSION
+// ===================================================================================
+function pis_get_dollar_rate() {
+    // Try to get from cache first
+    $cached_rate = get_transient('pis_dollar_rate');
+    if ($cached_rate !== false) {
+        return ['rate' => (float)$cached_rate, 'source' => 'cache'];
+    }
+
+    // If not in cache, fetch from URL
+    $url = 'https://www.tgju.org/profile/price_dollar_rl';
+    $response = wp_remote_get($url, ['timeout' => 10]);
+
+    if (is_wp_error($response) || wp_remote_retrieve_response_code($response) != 200) {
+        // If fetching fails, use the last known good rate from the database
+        $fallback_rate = get_option('pis_last_known_dollar_rate', 0);
+        return ['rate' => (float)$fallback_rate, 'source' => 'fallback'];
+    }
+
+    $body = wp_remote_retrieve_body($response);
+    $dom = new DOMDocument();
+    @$dom->loadHTML($body);
+    $xpath = new DOMXPath($dom);
+
+    // Query for the specific span
+    $nodes = $xpath->query('//span[@data-col="info.last_trade.PDrCotVal"]');
+
+    if ($nodes->length > 0) {
+        $rate_str = $nodes->item(0)->nodeValue;
+        $rate = (float)str_replace(',', '', $rate_str);
+
+        if ($rate > 0) {
+            // Save to cache for 1 hour
+            set_transient('pis_dollar_rate', $rate, HOUR_IN_SECONDS);
+            // Save to database as the last known good rate
+            update_option('pis_last_known_dollar_rate', $rate);
+            return ['rate' => $rate, 'source' => 'live'];
+        }
+    }
+
+    // If everything fails, use the fallback rate
+    $fallback_rate = get_option('pis_last_known_dollar_rate', 0);
+    return ['rate' => (float)$fallback_rate, 'source' => 'fallback_after_parse_fail'];
+}
+
 
 // ===================================================================================
 // SECTION 2: WOOCOMMERCE INTEGRATION
@@ -221,18 +266,51 @@ function pis_make_variation_unpurchasable_if_overdue($is_purchasable, $variation
 }
 
 add_filter('woocommerce_get_price_html', 'pis_change_price_display_if_overdue', 100, 2);
-function pis_change_price_display_if_overdue($price_html, $product) { 
-    if ($product && $product->get_id() && pis_is_product_inquiry_overdue($product->get_id())) { 
-        if ($product->is_type('variable')) { 
-            return '<p class="pis-expired-price"><strong>برای استعلام قیمت با شماره <a href="tel:02191093660">02191093660</a> تماس بگیرین</strong></p>'; 
-        } else { 
-            global $wpdb; 
-            $table_prods = $wpdb->prefix . 'pis_inquiry_products'; 
-            $last_price = $wpdb->get_var($wpdb->prepare("SELECT price FROM $table_prods WHERE wc_product_id = %d", $product->get_id())); 
-            return '<span class="pis-expired-price">برای استعلام قیمت با شماره <a href="tel:02191093660">02191093660</a> تماس بگیرین<br><small>(آخرین قیمت ثبت شده: ' . number_format($last_price ?? 0) . ' تومان)</small></span>'; 
-        } 
-    } 
-    return $price_html; 
+function pis_change_price_display_if_overdue($price_html, $product) {
+    if (!$product || !$product->get_id()) {
+        return $price_html;
+    }
+
+    global $wpdb;
+    $table_prods = $wpdb->prefix . 'pis_inquiry_products';
+    $pis_product = $wpdb->get_row($wpdb->prepare("SELECT price, is_dollar, last_inquiry_date, inquiry_interval_days FROM $table_prods WHERE wc_product_id = %d", $product->get_id()));
+
+    if (!$pis_product) {
+        return $price_html;
+    }
+
+    $final_price = (float)$pis_product->price;
+    $is_rate_stale = false;
+
+    if ($pis_product->is_dollar) {
+        $dollar_rate_info = pis_get_dollar_rate();
+        $rate = $dollar_rate_info['rate'];
+
+        if ($rate > 0) {
+            $final_price = $pis_product->price * $rate;
+            if ($dollar_rate_info['source'] !== 'live' && $dollar_rate_info['source'] !== 'cache') {
+                $is_rate_stale = true;
+            }
+        } else {
+            return '<p class="pis-expired-price"><strong>برای استعلام قیمت با شماره <a href="tel:02191093660">02191093660</a> تماس بگیرین</strong></p>';
+        }
+    }
+
+    $is_inquiry_overdue = pis_is_product_inquiry_overdue($product->get_id());
+
+    if ($is_inquiry_overdue || $is_rate_stale) {
+        if ($product->is_type('variable')) {
+            return '<p class="pis-expired-price"><strong>برای استعلام قیمت با شماره <a href="tel:02191093660">02191093660</a> تماس بگیرین</strong></p>';
+        } else {
+            return '<span class="pis-expired-price">برای استعلام قیمت با شماره <a href="tel:02191093660">02191093660</a> تماس بگیرین<br><small>(آخرین قیمت ثبت شده: ' . number_format($final_price) . ' تومان)</small></span>';
+        }
+    }
+
+    if (function_exists('wc_price')) {
+        return wc_price($final_price);
+    }
+
+    return number_format($final_price) . ' تومان';
 }
 
 add_action('woocommerce_variable_add_to_cart', 'pis_replace_variations_with_message_if_overdue', 5);
@@ -1238,6 +1316,7 @@ function pis_handle_employee_form_submissions() {
                 'brand' => sanitize_text_field($_POST['product_brand']),
                 'car_models' => sanitize_textarea_field($_POST['car_models']),
                 'price' => floatval($_POST['product_price']),
+                'is_dollar' => isset($_POST['is_dollar']) ? 1 : 0,
                 'description' => sanitize_textarea_field($_POST['product_description']),
                 'inquiry_interval_days' => max(1, intval($_POST['inquiry_days'])),
                 'last_inquiry_date' => current_time('Y-m-d')
@@ -1372,6 +1451,7 @@ function pis_handle_employee_form_submissions() {
                 'brand' => sanitize_text_field($_POST['product_brand']),
                 'car_models' => sanitize_textarea_field($_POST['car_models']),
                 'price' => floatval($_POST['product_price']),
+                'is_dollar' => isset($_POST['is_dollar']) ? 1 : 0,
                 'description' => sanitize_textarea_field($_POST['product_description']),
                 'inquiry_interval_days' => max(1, intval($_POST['inquiry_days']))
             ];
@@ -1518,6 +1598,9 @@ function pis_render_add_product_section() {
             <div class="pis-form-group">
                 <label>قیمت:</label>
                 <input type="number" step="any" name="product_price" required>
+            </div>
+             <div class="pis-form-group">
+                <label><input type="checkbox" name="is_dollar" value="1"> قیمت به دلار می‌باشد</label>
             </div>
             <div class="pis-form-group">
                 <label>توضیحات (اختیاری):</label>
@@ -1704,6 +1787,9 @@ function pis_render_edit_product_form($product_id) {
                 <label>قیمت فعلی:</label>
                 <input type="number" step="any" name="product_price" value="<?php echo esc_attr($product->price); ?>" required>
             </div>
+            <div class="pis-form-group">
+                <label><input type="checkbox" name="is_dollar" value="1" <?php checked($product->is_dollar, 1); ?>> قیمت به دلار می‌باشد</label>
+            </div>
             
             <div class="pis-form-group">
                 <label>توضیحات (اختیاری):</label>
@@ -1820,7 +1906,7 @@ function pis_render_product_list_section() {
                             <small>برند: <?php echo esc_html($prod->brand); ?></small>
                         </td>
                         <td><?php echo esc_html($prod->category_name ?? 'بدون دسته'); ?></td>
-                        <td><?php echo number_format($prod->price); ?> تومان</td>
+                        <td><?php echo number_format($prod->price); ?> <?php echo $prod->is_dollar ? '$' : 'تومان'; ?></td>
                         <td>
                             <?php echo esc_html(pis_format_date_to_jalali($prod->last_inquiry_date)); ?><br>
                             <small>(نوبت بعدی: <?php echo esc_html(pis_format_date_to_jalali(date('Y-m-d', $next_inquiry_timestamp))); ?>)</small>
